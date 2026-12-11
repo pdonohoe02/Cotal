@@ -7,6 +7,7 @@ import { discardSeatArtifacts } from "./artifacts.js";
 import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
+import { assertUserManager, launchingUserService, scopeOccurrence, seatScopeName, spawnInScope, stopOwnedScope, type ScopeOccurrence } from "./scope.js";
 
 export interface SeatLaunchSpec {
   command: string;
@@ -16,6 +17,7 @@ export interface SeatLaunchSpec {
   confirmBefore?: readonly import("./startup-confirm.js").StartupReply[];
   confirmReady?: readonly string[];
   confirmBlockers?: readonly import("./startup-confirm.js").StartupBlocker[];
+  confirmNotice?: string;
   /** The launch's private temporary directories, recorded on the seat record (see SeatRecord). */
   artifacts?: string[];
 }
@@ -140,7 +142,7 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
   }
   // A throw from here on proves nothing about the child, which the custodian may have started. Its
   // files are the custodian's to remove once it sees that child exit.
-  const { child, launchFd, launchPath, recPath, logPath } = started;
+  const { child, launchFd, launchPath, recPath, logPath, scope } = started;
   closeSync(launchFd);
   try {
     unlinkSync(launchPath);
@@ -148,8 +150,12 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
     /* child still holds the fd */
   }
   child.unref();
+  // This loop never yields to the event loop, so the helper is not reaped while it runs: its pid
+  // stays this launch's, as a zombie at worst, and a membership read cannot match a reused pid.
+  let occurrence: ScopeOccurrence | undefined;
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
+    if (scope && child.pid !== undefined && occurrence?.state !== "owned" && pidLive(child.pid)) occurrence = scopeOccurrence(scope, child.pid);
     try {
       const rec = readRecord(recPath);
       if (rec.custodianPid > 0 && rec.childPid > 0) {
@@ -159,23 +165,57 @@ export function launchSeat(opts: LaunchSeatOpts): SeatRecord {
       /* record not written yet */
     }
     if (!pidLive(child.pid)) {
+      const retained = scope ? abandonScope(scope, occurrence) : "";
       let err = "";
       try {
         err = readFileSync(logPath, "utf8").trim();
       } catch {
         /* no log */
       }
-      throw new Error(`custodian exited before ready: ${err || `pid ${String(child.pid)} gone`}`);
+      throw new Error(`custodian exited before ready: ${err || `pid ${String(child.pid)} gone`}${retained}`);
     }
     spawnSync("sleep", ["0.025"], { stdio: "ignore" });
   }
-  throw new Error(`custodian did not write a seat record at ${recPath}`);
+  // The launch is abandoned. With a scope, `systemd-run` may still be waiting on the user manager:
+  // it is this process's own unreaped child, so its pid is safe to signal, and killing it first means
+  // it can never exec a second custodian afterwards. A launch without a scope keeps today's behaviour.
+  let retained = "";
+  if (scope) {
+    if (child.pid !== undefined && occurrence?.state !== "owned") occurrence = scopeOccurrence(scope, child.pid);
+    child.kill("SIGKILL");
+    retained = abandonScope(scope, occurrence);
+  }
+  throw new Error(`custodian did not write a seat record at ${recPath}${retained}`);
+}
+
+/** Ends the scope of an abandoned launch only when this launch proved it created that occurrence.
+ *  Otherwise the unit is left as it is, and the returned text says why for the launch's error. */
+function abandonScope(scope: string, occurrence: ScopeOccurrence | undefined): string {
+  const kept = (why: string): string => `; seat scope ${scope} was not stopped, because ${why}`;
+  if (occurrence === undefined) return kept("this launch never saw its helper in that unit");
+  switch (occurrence.state) {
+    case "owned":
+      try {
+        stopOwnedScope(scope, occurrence.invocation);
+        return "";
+      } catch (e) {
+        return `; ${(e as Error).message}`;
+      }
+    case "foreign":
+      return kept("another unit already holds that name");
+    case "unreadable":
+      return kept(`its ownership could not be read: ${occurrence.detail}`);
+    case "not-yet":
+      return kept("this launch never saw its helper in that unit");
+  }
 }
 
 /** Every refusal a launch can make, then the custodian's spawn. A throw here means no process exists. */
 function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   if (process.platform !== "linux") throw unsupportedTransport();
   const assignment = assignmentOf(opts);
+  const service = launchingUserService();
+  if (service) assertUserManager(service);
   mkdirSync(opts.root, { recursive: true, mode: 0o700 });
   const id = assertSeatId(opts.id ?? seatId());
   const token = capabilityToken();
@@ -187,6 +227,7 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   mkdirSync(dirname(recPath), { recursive: true, mode: 0o700 });
   const logPath = join(dirname(recPath), "custodian.log");
   const run = runMarker();
+  const scope = service ? seatScopeName(id) : undefined;
   const payload = JSON.stringify({
     id,
     name: opts.name,
@@ -202,9 +243,11 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
     confirmBefore: opts.spec.confirmBefore,
     confirmReady: opts.spec.confirmReady,
     confirmBlockers: opts.spec.confirmBlockers,
+    confirmNotice: opts.spec.confirmNotice,
     ...(opts.spec.artifacts?.length ? { artifacts: opts.spec.artifacts, artifactRoot } : {}),
     run,
     ...assignment,
+    ...(scope ? { scope } : {}),
     // Resolved HERE, not in the custodian: the custodian's environment is scrubbed to `PATH` plus the
     // run marker, so it cannot read an override the caller set.
     unattendedMs: unattendedMs(),
@@ -219,14 +262,22 @@ function startCustodian(opts: LaunchSeatOpts, artifactRoot: string) {
   const launchPath = join(dirname(recPath), "launch.json");
   writePrivate(launchPath, payload);
   const launchFd = openSync(launchPath, "r");
-  const child = spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run], {
-    detached: true,
-    stdio: [launchFd, "ignore", "ignore"],
-    // COTAL_RUN is re-exported so a custodian's own descendants stay attributable to the same run,
-    // and so `/proc/<pid>/environ` answers the same question argv does for a reader who can read it.
-    env: { PATH: process.env.PATH ?? "", COTAL_RUN: run },
-  });
-  return { child, launchFd, launchPath, recPath, logPath };
+  const argv = [process.execPath, custodianEntry(), RUN_MARKER_FLAG, run];
+  // COTAL_RUN is re-exported so a custodian's own descendants stay attributable to the same run,
+  // and so `/proc/<pid>/environ` answers the same question argv does for a reader who can read it.
+  const env = { PATH: process.env.PATH ?? "", COTAL_RUN: run };
+  if (scope) {
+    // systemd-run's own refusal is said in the custodian log; it carries no payload value.
+    const errFd = openSync(logPath, "a", 0o600);
+    try {
+      const child = spawnInScope(scope, id, argv, [launchFd, "ignore", errFd], env);
+      return { child, launchFd, launchPath, recPath, logPath, scope };
+    } finally {
+      closeSync(errFd);
+    }
+  }
+  const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: [launchFd, "ignore", "ignore"], env, windowsHide: true });
+  return { child, launchFd, launchPath, recPath, logPath, scope };
 }
 
 /** The record of a seat about to be adopted. Refuses a seat nobody can adopt: one whose custodian
